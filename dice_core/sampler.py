@@ -66,13 +66,25 @@ def dice_sample(
     base = model_patcher.model
     device = model_patcher.load_device
 
-    # force_full_load skips the lowvram staged-load branch so the whole unet stays
-    # resident; load_models_gpu() frees every other model (VAE/CLIP) not kept.
-    comfy.model_management.load_models_gpu([model_patcher], force_full_load=True)
-
+    # --- ComfyUI memory management (same fix as Sonic, 2026-12) ----------------
+    # DICE runs its own sliding-window loop, bypassing the native KSampler's VRAM
+    # accounting. force_full_load=True pinned the whole ~3.5GB UNet resident while
+    # all 3 CFG branches were merged into one batch=3*fpb (=75) forward; the
+    # activation peak then pushed a 12GB Windows card into WDDM shared-memory
+    # swapping (~20x slowdown, no error).
+    #
+    # Report the batch a SINGLE forward sees (the 3 CFG branches are split below)
+    # so comfy can pick full-load vs pinned/vbar partial-load on its own. With
+    # VRAM to spare it still keeps the UNet resident (fast); if tight it offloads
+    # instead of letting the activation peak spill to host RAM.
     if frames_per_batch is None:
         # official passes frames_per_batch = config.n_sample_frames (25), NOT int(fps).
         frames_per_batch = 25
+    latent_h, latent_w = ref_latent.shape[-2:]
+    input_shape = [frames_per_batch, 4, latent_h, latent_w]
+    activation_required = base.memory_required(input_shape)
+    comfy.model_management.load_models_gpu([model_patcher], memory_required=activation_required)
+
     dtype = base.get_dtype_inference()
 
     total = num_frames + frames_per_batch  # latent buffer length (official)
@@ -160,21 +172,30 @@ def dice_sample(
             batch_audio = indice_slice(audio_cond, idx_list)          # [3,fpb,32,1024]
             batch_emo = indice_slice(emo_cond, idx_list)              # [3,fpb,32,1024]
 
-            x_in = torch.cat([lat] * 3, dim=0).flatten(0, 1).to(dtype)   # [3*fpb,4,h,w]
-            conds = dict(
-                c_concat=c_concat.flatten(0, 1),
-                added_time_ids=added_time_ids,
-                dice_clip=batch_clip,
-                dice_audio=batch_audio,
-                dice_emo=batch_emo,
-                dice_mask=[face_mask, face_mask],
-                dice_pose=pose,
-            )
+            # ---- 3-way CFG as THREE SEPARATE forwards --------------------------
+            # Was: one apply_model with batch=3*fpb (75 at the official window).
+            # That forward's activation peak is what pushed 12GB into WDDM swap.
+            # Numerically identical: temporal attention is per-branch
+            # (image_only_indicator all-zero), spatial attention is per-batch,
+            # added_time_ids is the same for all three branches. Splitting cuts
+            # the activation peak 3x so the weight stream stays on the fast path.
+            denoised_rows = []
+            for b in range(3):
+                x_b = lat.flatten(0, 1).to(dtype)                          # [fpb,4,h,w]
+                conds_b = dict(
+                    c_concat=c_concat[b],                                    # [fpb,4,h,w] RAW (already 4D)
+                    added_time_ids=added_time_ids[b:b + 1],                 # [1,3]
+                    dice_clip=batch_clip[b:b + 1],                          # [1,fpb,1,1024]
+                    dice_audio=batch_audio[b:b + 1],                        # [1,fpb,32,1024]
+                    dice_emo=batch_emo[b:b + 1],                            # [1,fpb,32,1024]
+                    dice_mask=[face_mask, face_mask],
+                    dice_pose=pose,
+                )
+                d_b = base.apply_model(x_b, sigma, transformer_options={}, **conds_b)
+                denoised_rows.append(d_b.view(frames_per_batch, 4, latent_h, latent_w).float())
+                del x_b, conds_b, d_b
 
-            denoised = base.apply_model(x_in, sigma, transformer_options={}, **conds)
-            denoised = denoised.view(3, frames_per_batch, 4, latent_h, latent_w).float()
-
-            d_uncond, d_drop, d_cond = denoised[0], denoised[1], denoised[2]
+            d_uncond, d_drop, d_cond = denoised_rows[0], denoised_rows[1], denoised_rows[2]
             s1 = guidance_scale1[i]
             s2 = guidance_scale2[i]
             denoised_comb = d_uncond + s1 * (d_drop - d_uncond) + s2 * (d_cond - d_drop)
