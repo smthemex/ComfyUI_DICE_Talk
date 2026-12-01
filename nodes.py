@@ -45,9 +45,53 @@ def _pick_dice_unet():
     return None
 
 
+def _move_back(m, device):
+    """Re-park a cached model on the active device after an offload."""
+    if m is None:
+        return m
+    inner = getattr(m, "flownet", None) or getattr(m, "model", None) or m
+    if hasattr(inner, "to"):
+        inner.to(device)
+    owner = getattr(m, "facedet", None)
+    if owner is not None and hasattr(owner, "test_device"):
+        owner.test_device = device
+    return m
+
+
+def offload_private_models():
+    """Park plugin-private frontend models on CPU before the UNet sampling loop.
+
+    whisper / audio_linear / emo / pose_guider / yolo / RIFE are plain torch
+    modules kept in _cache on the GPU. They are NOT registered in comfy's
+    current_loaded_models, so free_memory() cannot evict them -- during sampling
+    they sit idle occupying hundreds of MB the UNet activation peak needs.
+    The getters re-park them on the active device on next use (PreData / RIFE),
+    so this is safe to call unconditionally at sampler entry.
+    """
+    dev_type = _device().type
+    if dev_type == "cpu":
+        return
+    cpu = torch.device("cpu")
+    front = _cache.get("audio_front")
+    if front is not None:
+        for m in front:
+            m.to(cpu)
+    for k in list(_cache):
+        if k.startswith("pose_guider_"):
+            _cache[k].to(cpu)
+    det = _cache.get("face_det")
+    if det is not None:
+        det.facedet.model.to(cpu)
+    rife = _cache.get("rife")
+    if rife is not None:
+        rife.flownet.to(cpu)
+    if dev_type == "cuda":
+        torch.cuda.empty_cache()
+
+
 def _get_face_detector():
     if "face_det" in _cache:
-        return _cache["face_det"]
+        return _move_back(_cache["face_det"], _device())
     det = AlignImage(_device(), det_path=os.path.join(_models_dir, "yoloface_v5m.pt"))
     _cache["face_det"] = det
     return det
@@ -55,7 +99,7 @@ def _get_face_detector():
 
 def _get_rife():
     if "rife" in _cache:
-        return _cache["rife"]
+        return _move_back(_cache["rife"], _device())
     rife = RIFEModel(device=_device())
     # RIFEModel.load_model() appends "flownet.pkl" internally -> pass the DIRECTORY.
     rife.load_model(os.path.join(_models_dir, "RIFE"))
@@ -72,7 +116,7 @@ def _get_audio_front():
     """
     key = "audio_front"
     if key in _cache:
-        return _cache[key]
+        return tuple(_move_back(m, _device()) for m in _cache[key])
     dev = _device()
 
     whisper = WhisperEncoder().to(dev).eval()
@@ -95,7 +139,7 @@ def _get_audio_front():
 def _get_pose_guider(dtype):
     key = "pose_guider_" + str(dtype)
     if key in _cache:
-        return _cache[key]
+        return _move_back(_cache[key], _device())
     pg = PoseGuider(conditioning_embedding_channels=320, block_out_channels=(16, 32, 96, 256)).to(_device()).eval()
     sd = torch.load(os.path.join(_models_dir, "pose_guider.pth"), map_location="cpu", weights_only=True)
     pg.load_state_dict(sd, strict=True)
@@ -329,6 +373,11 @@ class DICENativeSampler:
         latent_h, latent_w = dice_data["ref_latent"].shape[-2:]  # raw latent spatial size
         dev = _device()
         fpb = frames_per_batch if frames_per_batch else 25
+
+        # Free idle frontend models (whisper/audio/emo/pose/yolo/RIFE) from the
+        # GPU before the UNet loop. They were needed by PreData and will be
+        # needed again by RIFE, but not during sampling.
+        offload_private_models()
 
         # Official RNG: global torch.manual_seed + randn on CUDA in fp16. The wrapper path
         # passes img_latent, so the pipeline's noise_aug draw is skipped -> the latent noise
